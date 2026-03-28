@@ -268,6 +268,78 @@ class TestAgentScenarios(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Order status check scenario
+# ---------------------------------------------------------------------------
+
+class TestOrderStatusCheck(unittest.TestCase):
+    """Scenario: customer asks for status of an in-flight order (not refundable)."""
+
+    def test_shipped_order_status(self):
+        """lookup_order returns 'shipped' status correctly."""
+        result = lookup_order("ORD-1002")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["order"]["status"], "shipped")
+        self.assertEqual(result["order"]["customer_id"], "CUST001")
+
+    def test_refund_blocked_for_shipped_order(self):
+        """process_refund must be rejected for an order that is not yet delivered."""
+        result = process_refund("ORD-1002")  # status: shipped
+        self.assertIn("error", result)
+        self.assertNotIn("success", result)
+        self.assertIn("delivered", result["error"].lower())
+
+    def test_refund_blocked_for_processing_order(self):
+        """process_refund must be rejected for an order still being processed."""
+        result = process_refund("ORD-1004")  # status: processing
+        self.assertIn("error", result)
+        self.assertIn("delivered", result["error"].lower())
+
+    @patch("anthropic.Anthropic")
+    def test_agent_informs_customer_of_shipped_status(self, MockAnthropic):
+        """Agent looks up the order and informs the customer it has shipped."""
+        from agent.agent import CustomerSupportAgent
+
+        mock_client = MagicMock()
+        MockAnthropic.return_value = mock_client
+
+        # First call: Claude requests lookup_order
+        tool_block = MagicMock()
+        tool_block.type = "tool_use"
+        tool_block.id = "tu_status_01"
+        tool_block.name = "lookup_order"
+        tool_block.input = {"order_id": "ORD-1002"}
+
+        tool_resp = MagicMock()
+        tool_resp.stop_reason = "tool_use"
+        tool_resp.content = [tool_block]
+
+        # Second call: Claude returns status info
+        text_block = MagicMock()
+        text_block.type = "text"
+        text_block.text = (
+            "Your order ORD-1002 (Phone Case x2) has been shipped and is on its way! "
+            "Please allow 3–5 business days for delivery. "
+            "Note: refunds are only available after delivery."
+        )
+        end_resp = MagicMock()
+        end_resp.stop_reason = "end_turn"
+        end_resp.content = [text_block]
+
+        mock_client.messages.create.side_effect = [tool_resp, end_resp]
+
+        os.environ["ANTHROPIC_API_KEY"] = "test-key"
+        agent = CustomerSupportAgent()
+        ctx = ConversationContext(session_id="s-status")
+
+        response = agent.chat("Where is my order ORD-1002?", ctx)
+
+        self.assertIn("shipped", response.lower())
+        self.assertFalse(ctx.resolved)   # Not resolved — no refund issued
+        self.assertFalse(ctx.escalated)
+        self.assertEqual(mock_client.messages.create.call_count, 2)
+
+
+# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
